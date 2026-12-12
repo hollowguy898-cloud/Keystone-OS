@@ -87,4 +87,4 @@ Depended on by: the release process (design freeze is a gate for implementation 
 Signatures at the boundary: none; this protocol operates on documents only.
 
 **Known Limitations**
-The protocol reviews design documents; it does not review code, which does not exist yet. Rounds are sequential; there is no partial review of a subset of documents. The protocol has no authority over the standards; a finding that requires changing a standard is recorded as Info with a recommendation to the standards owner. Three such findings exist: R1-R4-22 and R1-R5-27 from round 1, and R2-R5-14 from round 2.
+The protocol reviews design documents; it does not review code, which does not exist yet. Rounds are sequential; there is no partial review of a subset of documents. The protocol has no authority over the standards; a finding that requires changing a standard is recorded as Info with a recommendation to the standards owner. The round records list them and the count grows as rounds add them (R8-R5-9): R1-R4-22 and R1-R5-27 (round 1), R2-R5-14 (round 2), and the round-7 standards findings (R7-R1-22, R7-R1-23, R7-R2-16, R7-R2-17, R7-R3-25, R7-R4-26, R7-R4-27, R7-R5-13).

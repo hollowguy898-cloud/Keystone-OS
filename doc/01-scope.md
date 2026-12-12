@@ -80,7 +80,7 @@ Product inventory coverage (all 41 sections):
 | 12 | Input | PS/2 keyboard designed R1 (IOAPIC platform path); pointer, touch deferred to R3 |
 | 13 | Audio | Deferred to R3 |
 | 14 | Power | Deferred to R2 (no suspend in R1) |
-| 15 | IPC | Designed (60) |
+| 15 | IPC | Designed (60 primitives — waits, events, grants; the pipe protocol is 65's runtime library, R8-R4-7) |
 | 16 | Executable loading | Designed (25, KEF); the stable-syscall-ABI items of 16.2 are designed in 30 (additive versioning); C runtime non-goal R1, recorded |
 | 17 | Core libraries | Tether runtime and syscall wrappers designed in 65; C stdlib non-goal R1 (recorded) |
 | 18 | Services | 18.1 designed (65); 18.2 subset designed (log, console, network time); remainder deferred to R2 (recorded) |

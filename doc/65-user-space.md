@@ -47,11 +47,14 @@ Console      = struct {
 
 Kbd         = struct {            // the kernel-side PS/2 driver contract lives in 40
     queue:     Ring<KeyEvent; 64>,// the bounded key-event queue this handle reads;
-                                  // overflow drops and counts (40 invariant)
+                                  // overflow drops and counts (40 invariant 12)
 }
 
 Runtime      = struct {           // the user-space runtime every program runs on
-    wrappers: [SysWrapper; 13],   // one per published syscall (30), exact signatures
+    wrappers: [SysWrapper; 15],   // one per published syscall (30: fifteen entries
+                                  // including sys_process_exit and sys_file_ops,
+                                  // revision 9), exact signatures (R8-R4-6, R8-R5-1,
+                                  // R8-R3-5)
     heap:      *Heap,             // user heap on sys_map with an explicit bump-plus-free
                                   // list allocator per THPCS 9.1; minimum block 64 B,
                                   // arena grown by sys_map in 256 KiB steps
@@ -77,7 +80,9 @@ Keyboard input contract: the kernel-side driver in 40 initializes the controller
 
 User-space runtime: the startup convention and wrapper table are compiled into every image by the Tether toolchain at the recorded flags; the heap grows through sys_map and never shrinks in R1; the runtime holds no handles beyond those passed by the spawner.
 
-Shell builtins: ls, cat, stat, ps, kill, sysinfo (boot record and DomainStats), mount listing. The shell holds no handles beyond console and the transfer-gated mounts granted by init.
+Shell builtins: ls, cat, stat, ps, kill, sysinfo (boot record and DomainStats), mount listing. The shell holds no handles beyond console, the transfer-gated mounts granted by init, and the read-write task handles init grants it for ps and kill — task and process operations go through sys_task_ops with the handle-authority rule (30; R8-R4-3), so the shell can never cancel a task or process it does not hold a handle to.
+
+Pipe runtime protocol (R8-R4-7, owned here per 60's primitives): a pipe is a ring buffer over pages granted through sys_grant_ops, synchronized by sys_wait_ops on the ring's fill and drain words — a reader on an empty ring and a writer on a full ring both wait with a per-call timeout in ns (default 5 s, range 0..=60 s), expiry returns KErr::TimeOut with no data consumed (R1-R4-21), and each transfer wakes the counterpart word; the ring capacity default is 64 KiB. The kernel provides no pipe object (60).
 
 Cost: service start O(image size) per 25; supervision O(1) per event; console blit O(80*25) per frame. Space: O(services) plus the fixed LogRing, font, and text buffer.
 
@@ -96,6 +101,8 @@ Signatures at the boundary:
 ```text
 fn service_start(s: &Service) -> Result<Handle, KErr>
 fn log_write(ev: LogEvent) -> Result<(), KErr>     // kernel-side, restricted context
+// LogEvent = struct { ts: u64, level: Level, msg: [u8; 96] }, declared here
+// (R8-R5-4); bounded fields only, formatted into the pre-allocated LogRing
 fn console_write(s: &[u8]) -> Result<(), KErr>
 ```
 

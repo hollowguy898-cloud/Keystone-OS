@@ -21,9 +21,11 @@ PerCpu = struct {
     nmi_stack: *u8,               // NMI stack, 4 KiB (IST2), guard page
     df_stack:  *u8,               // double-fault stack, 4 KiB (IST3), guard page
     quiesce_gen: AtomicU64,       // incremented at every safe point, every schedule,
-                                  // and every idle hlt-wake (20);
-                                  // read by 10's accounting and by revocation waiters;
-                                  // NMI handlers read it, never increment it
+                                  // every idle hlt-wake (20), and every interrupt
+                                  // return to a task context with preempt_count zero
+                                  // (40; R8-R1-2); read by 10's accounting and by
+                                  // revocation waiters; NMI handlers read it, never
+                                  // increment it
     in_idle:   AtomicBool,        // set by the idle body (20) before every hlt and
                                   // cleared on every wake; the NMI handler reads it:
                                   // a halted CPU is healthy by definition and is
@@ -36,18 +38,30 @@ PerCpu = struct {
                                   // from a nested ISR; deferred to the next safe point
                                   // while preempt_count is nonzero, 20; R4-R1-1);
                                   // bit 1: need_resched
+    batch:     AtomicPtr<BatchDesc>,  // the per-CPU shootdown mailbox: written by an
+                                  // initiator under this CPU's batch lock with a
+                                  // release store before the ICR write, read with an
+                                  // acquire load in the shootdown stub (R8-R3-12)
 }
 
 TaskCtx = struct {                // the switch-side context record (R7-R5-9)
-    callee_gprs: [u64; 8],        // callee-saved GPRs
+    callee_gprs: [u64; 6],        // rbx, rbp, r12-r15 (the SysV callee-saved set;
+                                  // R8-R3-16)
+    ksp:       u64,               // the outgoing task's saved kernel RSP (R8-R3-16)
     xsave_area: *u8,              // XSAVE image, sized from the boot CPU
     user_gsbase: u64,             // the task's user GS base, preserved across switches
 }
 
-Gdt   = [SegmentDesc; 5]          // null, ring-0 code, ring-0 data, ring-3 code
-                                  // (loaded by sysret; no other use in R1), ring-3
-                                  // data (loaded by sysret; no other use in R1)
-                                  // (R7-R3-22)
+Gdt   = [SegmentDesc; 5]          // null, ring-0 code, ring-0 data, ring-3 code,
+                                  // ring-3 data. SYSRET loads CS = STAR[63:48] + 16
+                                  // (the ring-3 code descriptor) and SS = STAR[63:48]
+                                  // + 8 (the kernel-data slot's selector value with
+                                  // RPL 3; the implicit SYSRET SS load performs no
+                                  // descriptor checks in long mode); the fifth
+                                  // descriptor (ring-3 data) is loaded only by explicit
+                                  // loads, never by sysret. STAR layout: bits 47:32
+                                  // the kernel CS for SYSCALL, bits 63:48 the user-CS
+                                  // base for SYSRET (R7-R3-22, corrected R8-R1-11)
 Tss   = struct {                   // one per CPU; holds IST2 (NMI, vector 2) and
                                   // IST3 (#DF, vector 8); external interrupt gates
                                   // select no IST (R4-R3-2); ist[0] (IST1) is
@@ -63,10 +77,18 @@ MsrSet = struct {                  // programmed at bring-up; owner of the value
                                   // CR4.OSXSAVE (programmed after the 01 XSAVE check),
                                   // CR0.PG and CR0.WP (read-only static data). The BSP
                                   // side is programmed by 05 via 70; each AP side is
-                                  // programmed by ap_entry (70)
-    star:     u64,                 // sysret selector layout: ring-0 and ring-3 selectors
+                                  // programmed by ap_entry (70), except the long-mode
+                                  // entry subset (EFER.LME, CR4.PAE, CR3, CR0.PG),
+                                  // which the 16-bit trampoline stub programs from the
+                                  // real-mode bootstrap environment before ap_entry's
+                                  // first instruction (R8-R3-7)
+    star:     u64,                 // sysret selector layout: bits 47:32 the kernel CS
+                                  // for SYSCALL, bits 63:48 the user-CS base for
+                                  // SYSRET (R8-R1-11)
     lstar:    u64,                 // syscall stub address (30)
-    sfmask:   u64,                 // FMASK: IF, DF, AC cleared on entry
+    sfmask:   u64,                 // FMASK: IF, DF, AC, and TF cleared on entry (TF
+                                  // added R8-R3-2: a user-set trap flag cannot raise
+                                  // a ring-0 #DB on the stub's first instruction)
     kgsbase:  u64,                 // KERNEL_GS_BASE; two-interval rule (invariant 5)
     tsc_aux:  u64,                 // IA32_TSC_AUX = CpuId, the data source of the
                                   // getcpu fast path (30); RDTSCP is mandatory (01)
@@ -87,7 +109,7 @@ PioWidth = enum { Byte, Word, Dword }   // the pio access width (R7-R1-20, R7-R5
 Per-profile ordering contract: KS-A (x86-64 TSO) release stores are ordered and plain loads are ordered; KS-B requires acquire loads at consumers and a release barrier before device doorbell stores. Every ordering claim in an L1 or L2 document names its profile through these primitive names.
 
 **Algorithm**
-`ipi_shootdown(cpus, batch)`: a self-targeted batch is applied synchronously on the initiator before the wait begins, with the initiator's acknowledgement counted before waiting (R2-R1-5). For each remaining target CPU, send the shootdown vector carrying a pointer to the shared BatchDesc; the receiving CPU applies INVPCID by PCID (or a full flush when full_as), decrements ack with a release store, and returns from the IPI. The initiator waits with interrupts enabled, holding no other lock, and returns Done when ack reaches zero. Cost O(k) in targets, O(1) per target, space O(1) per batch.
+`ipi_shootdown(cpus, batch)`: a self-targeted batch is applied synchronously on the initiator before the wait begins, with the initiator's acknowledgement counted before waiting (R2-R1-5). For each remaining target CPU, write the BatchDesc pointer into the target's per-CPU mailbox (PerCpu.batch) under the target's batch lock with a release store, then send the shootdown vector; the receiving CPU reads the mailbox with an acquire load, applies INVPCID by PCID (or a full flush when full_as; kernel-half remappings use the all-context-including-globals invalidation, INVPCID type 3, R8-R3-9), decrements ack with a release store, and returns from the IPI. The initiator holds each target's batch lock until that target's acknowledgement is observed, so concurrent initiators queue by the batch lock rather than overwrite each other's mailbox slot (R8-R3-12); the initiator otherwise waits with interrupts enabled and returns Done when ack reaches zero. Cost O(k) in targets, O(1) per target, space O(1) per batch.
 
 `as_switch(next)`: KS-A loads CR3 with the target PCID; the NOFLUSH bit is set only when switching to an AS whose PCID has not been stolen or flushed since this CPU last ran it; otherwise the load flushes. KS-B loads TTBR0 with the ASID and the equivalent rule (R2-R3-9). Cost O(1).
 
@@ -131,4 +153,4 @@ fn percpu(cpu: CpuId) -> Result<&PerCpu, KErr>
 ```
 
 **Known Limitations**
-One shootdown vector and one reschedule vector; vector allocation is fixed at boot. BatchDesc payload is a pointer; at most one outstanding batch per initiator, concurrent initiators queue by the per-CPU batch lock, a leaf class in the 20 order acquired with no other class held (R7-R1-9). The XSAVE area is sized from the boot CPU; heterogeneous XSAVE component sets are out of scope for the declared target (single-CPU-model requirement recorded in 01). User-mode GS is unspecified in R1: there is no user GS API in the syscall set (30); the kernel preserves whatever user value the task had in TaskCtx (R2-R3-1).
+One shootdown vector and one reschedule vector; vector allocation is fixed at boot. BatchDesc payload is a pointer delivered through the per-CPU mailbox (PerCpu.batch, written under the target's batch lock with a release store before the ICR write; the initiator holds each target's batch lock until that target's acknowledgement, so concurrent initiators queue by the batch lock, a leaf class in the 20 order acquired with no other class held; R7-R1-9, R8-R3-12). The XSAVE area is sized from the boot CPU; heterogeneous XSAVE component sets are out of scope for the declared target (single-CPU-model requirement recorded in 01). User-mode GS is unspecified in R1: there is no user GS API in the syscall set (30); the kernel preserves whatever user value the task had in TaskCtx (R2-R3-1).

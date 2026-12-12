@@ -12,6 +12,14 @@ PrivIdx     = u32                // the authoritative kernel-side ring index cop
 
 IoRing      = struct {
     id:      RingId,
+    lock:    RawSpin,            // THPCS 16.5 field set (R8-R5-5): protects the ring
+                                  // halves and the private indices; permitted
+                                  // contexts: task only; reentrancy: none; fairness:
+                                  // none; never blocks. The per-ring lock is the ring
+                                  // class in 20's global order, outside the domain
+                                  // class, never held across the transaction class or
+                                  // the IOMMU arena's no-acquisition rules (R6-R2-3,
+                                  // R8-R4-8)
     sq:      RingHalf,            // user writes entries, kernel consumes
     cq:      RingHalf,            // kernel writes entries, user consumes
     ksq_idx: PrivIdx,             // authoritative kernel copies of the indices (R1-R2-9):
@@ -21,21 +29,28 @@ IoRing      = struct {
 }
 
 RingHalf    = struct {
-    pages:   [FrameId],           // double-mapped: one frame set, two mappings
+    pages:   [FrameId],           // double-mapped: one frame set, two mappings; the
+                                  // frame count per half is ceil(cap x entry_size /
+                                  // 4096), pinned at ring creation and charged to the
+                                  // owner's quota (R8-R2-16)
     head:    AtomicU32,           // consumer index
     tail:    AtomicU32,           // producer index
     cap:     RingCap,
 }
 
-Sqe         = struct {
+Sqe         = struct {           // packed 48 bytes, 8-byte aligned (THPCS 3.8;
+                                  // R8-R2-16)
     op:      Op,                  // Read | Write | Sync | NetSend | NetRecv
-    handle:  Handle,              // Volume or Socket with matching rights
+    handle:  Handle,              // Volume, File, or Socket with matching rights
+                                  // (File added, R8-R3-5: the file data plane rides
+                                  // io_submit; 55 owns the semantics)
     off:     u64, len: u32,
     buf:     UserPtr,             // validated; page alignment not required
-    flags:   SqeFlags,            // fixed buffers, barrier semantics
+    flags:   SqeFlags,            // SqeFlags = u8: bit 0 NOWAIT, bits 1..=7 reserved
+                                  // zero (R8-R2-16)
     user_tag: u64,
 }
-Cqe         = struct { result: RetWord, user_tag: u64 }   // RetWord is 30's ABI type (R7-R3-23)
+Cqe         = struct { result: RetWord, user_tag: u64 }   // packed 16 bytes; RetWord is 30's ABI type (R7-R3-23, R8-R2-16)
 
 DmaDomain   = struct {            // created and mapped before the controller is enabled;
                                  // there is no identity mapping window in R1
@@ -46,7 +61,12 @@ DmaDomain   = struct {            // created and mapped before the controller is
                                   // and equivalents) carved at ring creation and
                                   // pre-registered so the submission fast path performs
                                   // no per-request map or unmap, pinned user buffers per
-                                  // request; removed at ring or device teardown
+                                  // request; removed at ring or device teardown.
+                                  // The per-request map/unmap operations take exactly
+                                  // the IOMMU arena class of 20's global order —
+                                  // acquired under the ring class on the submission
+                                  // path and with no other class held on the completion
+                                  // path (R8-R4-8)
                                   // (R2-R3-6, R2-R2-14)
 }
 PoolCapacityRule: worst case one descriptor entry per pinned page minus one, per
@@ -60,7 +80,7 @@ PRP model (R1-R3-6): PRP1 carries the buffer start at an arbitrary offset; PRP2 
 `io_submit(ring, count)` (R1-R3-7, R1-R2-9):
 1. Copy in the SQE batch. Validate every entry: handle resolution and rights, buffer bounds, offset and length overflow. A malformed batch aborts with `KErr::Invalid` and executes nothing.
 2. Validate the user-published indices against the authoritative kernel copies: sq.tail monotonic non-decreasing, the difference from the consumed count bounded by capacity, masked at use; a violation returns `KErr::Invalid` with a logged counter; user tampering with kernel-written fields (cq.tail, sq.head) is detected by the same monotonicity check.
-3. Pre-pin all entries: `pin` (15) elevates refc for every buffer page and registers the request's IOVA range in the device arena. A pin or map failure before the head advance aborts the whole batch atomically (invariant 6).
+3. Pre-pin all entries: `pin` (15) elevates refc for every buffer page and registers the request's IOVA range in the device arena. A pin or map failure before the head advance aborts the whole batch atomically (invariant 6). Pressure discipline (R8-R2-1): an allocator call on this path that observes the memory-pressure shortfall runs stage 1 (clean reclaim, domain and page-cache classes only) in context and otherwise returns KErr::NoMem — the stage-2 writeback is posted to a kworker as deferred work per 80 and never runs under the ring lock.
 4. Advance the SQ head with a release store; on KS-A a release store suffices, on KS-B an acquire load is required at the consumer (per-profile rule named per 05).
 5. Submit per op class (R5-R3-2): storage ops (Read, Write, Sync) are submitted to the device queue within the syscall; NetSend and NetRecv are enqueued as deferred items to the flow CPU's kworker per 52, which performs the device submission. A per-entry failure at either hop produces an error CQE for that entry before the syscall returns or at the deferred hop's completion; the CQE count always equals the consumed count (invariant 6).
 

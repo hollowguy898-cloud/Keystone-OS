@@ -43,6 +43,8 @@ Handle   = u64    // bits 0..15 index (0..4095), bits 16..63 gen (u48, monotonic
                    // a valid RetWord value (R2-R3-13) (owner: 25)
 PciAddr  = u16    // (bus:8, device:5, function:3) (owner: this document)
 VRange   = struct { base: VAddr, pages: u64 }     // page-aligned (owner: 15)
+UserPtr  = usize                                  // validated user-half pointer (owner: 15; R8-R5-4)
+PinSet   = struct { frames: [FrameId; 32], pages: u64 }  // pinned-frame set (owner: 15; R8-R5-4)
 TimerId  = u64    // monotonic (owner: 40)
 BatchDesc // (owner: 05; the structural declaration lives in 05's Formal Definitions; listed here as a reference only, R7-R5-10)
 FileId   = u64    // KS-FS inode id (owner: 55)

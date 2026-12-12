@@ -34,26 +34,44 @@ Region      = struct {
                                   // only such regions may ever hold x
 }
 AddressSpace = struct {
-    lock:     RawSpin,            // task context, bounded sections, never held across
-                                  // I/O; the fault path holds it for the lookup and the
-                                  // install recheck only (R2-R2-12)
+    lock:     RawSpin,            // THPCS 16.5 field set (R2-R2-12, R8-R1-9): protects the
+                                  // region records, root, cpus, and flush_pending;
+                                  // permitted contexts: task, bounded sections;
+                                  // reentrancy: none (any hold raises preempt_count);
+                                  // fairness: none; never blocks; never held across
+                                  // I/O — the fault path holds it for the lookup and
+                                  // the install recheck only
     root:    FrameId,             // PML4 frame
     regions: IntervalTree<Region>,  // augmented balanced tree, O(log n) ops
     cpus:    AtomicBitmap,        // superset of CPUs holding this AS in a TLB; updated
                                  // under the AS lock inside the switch (05)
-    pcid:    u16,                 // freed at teardown only after an ipi_shootdown flush
+    pcid:    u16,                 // 12-bit architectural width; PCID 0 is reserved for
+                                 // the boot/kernel context and never allocated, so
+                                 // allocation draws PCIDs 1..=4095 only; freed at
+                                 // teardown only after an ipi_shootdown flush
                                  // of this PCID on every AS.cpus CPU; on exhaustion the
                                  // least-recently-used PCID is stolen after performing
                                  // the same flush on every CPU in the victim's AS.cpus;
                                  // the victim is set PCID-less (sentinel) and marked
                                  // flush_pending, and allocates a fresh PCID at its next
-                                 // switch; the live-address-space limit is 4096 and
-                                 // as_create beyond it returns KErr::Busy (R3-R1-8)
+                                 // switch; the live-address-space limit is 4095 and
+                                 // as_create beyond it returns KErr::Busy (R3-R1-8;
+                                 // PCID 0 reserved, R8-R3-8)
     flush_pending: AtomicBool,   // set by initiators under the AS lock; checked under
                                  // the AS lock inside the switch (05)
 }
 VRange      = struct {           // page-aligned range; the owning declaration for 00's
     base:    VAddr,              // shared-type entry (R7-R2-11, R7-R5-9)
+    pages:   u64,
+}
+
+UserPtr     = usize              // a validated user-half pointer (below the kernel
+                                  // boundary, canonical), owned here; alignment and
+                                  // origin constraints are per call site; the lifetime
+                                  // rule is 30's: no user pointer is retained past
+                                  // syscall return (R8-R5-4)
+PinSet      = struct {           // the per-request pinned-frame set, owned here;
+    frames:  [FrameId; 32],      // returned by pin, consumed by unpin (R8-R5-4)
     pages:   u64,
 }
 ```
@@ -64,7 +82,7 @@ Ordering claims in this document follow the 05 per-profile rule (R2-R3-12): on K
 **Algorithm**
 Page fault path (task context, per-CPU):
 1. Under the AS lock, look up the region in the interval tree. No region, or access above perm: return KErr::Fault; the handler terminates the task (termination only in R1; there is no registered fault-event mechanism, a recorded limitation).
-2. Classify and resolve (the AS lock is dropped during any device I/O of a File fill, THPCS 17.2):
+2. Classify and resolve (the AS lock is released after the step-1 lookup and retaken at the step-4 recheck; no lock class is held across the resolution, and any device I/O of a File fill therefore runs lock-free per THPCS 17.2; R8-R2-6):
    - Anon (huge): allocate order 9 from 10, fill the full 2 MiB through the direct map, install the 2 MiB PTE.
    - Anon (4 KiB): allocate order 0, fill the full 4 KiB through the direct map.
    - File private: resolve through the page cache (55), retain one refc for the mapping, map read-only; a write fault takes the COW path.
@@ -82,7 +100,7 @@ All user-memory copies in the system (25, 30, 50, 52, 55, 60) route through thes
 `unmap(range)` and `mprotect(range, perm)`:
 1. Under the AS lock: remove or modify region records; perm is intersected with max_perm; a wider request returns KErr::Perm; x may be set only on regions carrying an image record; anonymous regions never gain x; grants are r and w only. Unmap of a Shared region collects the originating grant identifiers under the AS lock and removes them from the grant mappings lists after dropping the AS lock (60; R4-R1-2); a partial unmap splits the recorded entry and records the remnant as its own entry so revoke never unmaps stale or over-wide ranges (R3-R2-4, R4-R2-3).
 2. Unmap clears the PTEs with release stores and drops the frame references after the last acknowledgement (huge mappings drop via the head frame, 10's sub-frame rule; Shared mappings drop their own per-page references, so frames free when both the creation and the mapping references drain, R5-R4-1). mprotect is kind-aware and symmetric (R5-R2-1, R6-R2-2): narrowing may clear the w bit in place for every kind (the PTE stays present, so no fault window opens); widening may set w in place only for Anon and Shared regions. For File regions widening updates the region record's perm only and leaves the PTE read-only, so the write fault performs the COW copy (private) or the dirty marking and re-install (shared). For Device regions mprotect may clear and set w in place (no COW or dirty semantics exist for MMIO; the shootdown protocol applies as for every kind; R7-R2-6). The write fault's present-read-only to writable transition is an in-place bit update, the same install rule as the non-present CAS. For both operations, build one BatchDesc for the range (full_as when the range exceeds 64 pages); set flush_pending under the AS lock; drop the AS lock.
-3. A self-targeted batch is applied synchronously on the initiator (05); send ipi_shootdown to the remaining AS.cpus CPUs; the initiator waits with interrupts enabled, holding no other lock, bounded by the 10 ms safe-point interval, with a full-flush fallback.
+3. A self-targeted batch is applied synchronously on the initiator (05); send ipi_shootdown to the remaining AS.cpus CPUs; the initiator waits with interrupts enabled, holding no lock other than the target batch locks (05, R8-R3-12), bounded by the target's interrupt-disabled stretch (MAX_IRQOFF, 40) plus IPI delivery latency (R8-R3-11); the full-flush fallback is defined: the initiator sends an all-context flush IPI to every non-acknowledging target and returns only after every target's acknowledgement (R8-R3-11).
 4. The initiator re-reads AS.cpus after sending; CPUs that appeared concurrently are covered by flush_pending inside the switch (05).
 5. Return only after every acknowledgement.
 6. Page-table frames: allocated at map time; freed only with the whole tree at AS teardown; table frames count against the process quota.
@@ -121,4 +139,4 @@ fn unpin(p: PinSet) -> Result<(), KErr>
 ```
 
 **Known Limitations**
-1 GiB pages are not implemented; R1 uses 4 KiB and 2 MiB. No swap; pressure is handled by the reclamation stages in 80. NUMA placement is first-touch; mapped pages are never migrated. A huge mapping is split to 4 KiB before any pin, before any COW resolution, and before any partial-range unmap or mprotect: any operation whose range partially covers a huge mapping first splits the affected 2 MiB PTEs, elevating the head's refc to the live sub-mapping count in the same step (R5-R2-6). Huge is valid only for Anon regions: sys_map rejects huge for File, Shared, and Device regions with KErr::Invalid (R4-R2-11). Device mappings bypass the page cache; the memory type is per instance: write-combining for the framebuffer, uncached for any future MMIO instance (R4-R2-8). Huge-page default enablement is gated on the diagnostic row PC-15-3 (THPCS 11.6). There is no registered fault-event mechanism: a failed lookup terminates the task (R2-R2-16).
+1 GiB pages are not implemented; R1 uses 4 KiB and 2 MiB. No swap; pressure is handled by the reclamation stages in 80. NUMA placement is first-touch; mapped pages are never migrated. A huge mapping is split to 4 KiB before any pin, before any COW resolution, before any grant_create, and before any partial-range unmap or mprotect: any operation whose range partially covers a huge mapping first splits the affected 2 MiB PTEs, so a grant never spans a live 2 MiB PTE (R8-R2-3). The split arithmetic is external-reference-safe: the split adds the granter's sub-mapping references to the head's refc, never lowering it and never touching the grant-held portion — references held by grants and grantee mappings on the head are unaffected (R5-R2-6, R8-R2-3). Huge is valid only for Anon regions: sys_map rejects huge for File, Shared, and Device regions with KErr::Invalid (R4-R2-11). Device mappings bypass the page cache; the memory type is per instance: write-combining for the framebuffer, uncached for any future MMIO instance (R4-R2-8). Huge-page default enablement is gated on the diagnostic row PC-15-3 (THPCS 11.6). There is no registered fault-event mechanism: a failed lookup terminates the task (R2-R2-16).
