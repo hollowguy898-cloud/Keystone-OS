@@ -6,6 +6,9 @@ This component owns per-process submission and completion rings, the NVMe storag
 **Formal Definitions**
 ```text
 RingCap     = u32                // power of two, 256..=4096
+PrivIdx     = u32                // the authoritative kernel-side ring index copy,
+                                  // validated against every user-published index
+                                  // before use (R7-R3-23)
 
 IoRing      = struct {
     id:      RingId,
@@ -32,7 +35,7 @@ Sqe         = struct {
     flags:   SqeFlags,            // fixed buffers, barrier semantics
     user_tag: u64,
 }
-Cqe         = struct { result: ResultWord, user_tag: u64 }
+Cqe         = struct { result: RetWord, user_tag: u64 }   // RetWord is 30's ABI type (R7-R3-23)
 
 DmaDomain   = struct {            // created and mapped before the controller is enabled;
                                  // there is no identity mapping window in R1
@@ -63,7 +66,7 @@ PRP model (R1-R3-6): PRP1 carries the buffer start at an arbitrary offset; PRP2 
 
 Completion path (in the kworker, never in the ISR; R1-R1-5): the ISR dequeues the completion (acquire load on the device index) and enqueues deferred work; the kworker driver routine reads completions, builds CQEs, and for each request: device completion acknowledgement (acquire), IOMMU unmap of the request's IOVA range, IOTLB invalidation, then unpin (R1-R2-14). After the pins drop, the CQ tail is published with a release store and waiters are woken via the ring's event handle (60). The doorbell store is a release store after the descriptor is fully written (THPCS 13.4); on KS-B a barrier precedes every doorbell store (05).
 
-Teardown of a process with in-flight I/O (25 step 2): cancel, wait for completions; on timeout, the device reset path per THPCS 14.6 (controller disable, queue deletion, re-enable) before unmapping; the wait is bounded by the reset sequence.
+Teardown of a process with in-flight I/O: the 30 exit composition calls this component's cancel before 25's process_exit runs (25's composition rule, R7-R2-2): cancel, wait for completions; on timeout, the device reset path per THPCS 14.6 (controller disable, queue deletion, re-enable) before unmapping; the wait is bounded by the reset sequence (MAX_BOUNDED_SECTION, 40).
 
 All device-visible memory (queues, posted receive frames, header scratch, per-request descriptor structures including PRP lists, pinned user buffers) is registered in the owning domain before the device can reference it (R1-R3-8, R2-R3-6).
 
@@ -81,8 +84,8 @@ Cost: submission O(n) in batch size, O(1) per entry; completion O(1) per entry p
 7. The sibling-unmap race has a defined outcome: pins own the frame for the device's benefit and the device owns the content until the acknowledgement; the frame is released only after the pin drops, whatever the mapping state (enforcement: audit; stated as the defined behavior, R1-R3-5).
 
 **Integration Points**
-Depends on: 10 (frames), 15 (pin, unpin, direct map, accessors for the SQE copy), 25 (ring ownership, rights), 40 (MSI-X, deferred work), 60 (event handles, waits), 05 (fences, per-profile doorbell ordering). Handle resolution at the 30 composition point (00).
-Depended on by: 52 (net ops ride the same rings), 55 (page cache fill and writeback), 30 (entry).
+Depends on: 10 (frames), 15 (pin, unpin, direct map, accessors for the SQE copy), 40 (MSI-X, deferred work), 60 (event handles, waits), 05 (fences, per-profile doorbell ordering). Handle and ring-ownership resolution at the 30 composition point (00); no 25 edge exists (R6-R1-3, R7-R5-1).
+Depended on by: 52 (net ops ride the same rings), 55 (page cache fill and writeback), 30 (entry), 70 (init: controller and ring bring-up).
 Signatures at the boundary:
 ```text
 fn io_ring_create(cap: RingCap) -> Result<Handle, KErr>

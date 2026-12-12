@@ -68,7 +68,7 @@ Product inventory coverage (all 41 sections):
 |---|---|---|
 | 1 | Platform | Designed subset: one architecture, UEFI 2.5+, ACPI 6.x; editions: single configuration; ARM deferred (KS-B) |
 | 2 | Firmware, boot, recovery | 2.1 designed (70, 80 shim enrollment); 2.2 designed except fallback selection (deferred to R2 with recovery); 2.3 service startup designed, login screen and profile loading deferred with accounts to R2 (row 19) |
-| 3 | Kernel | Designed (05, 10, 15, 20, 25, 40) |
+| 3 | Kernel | Designed (05, 10, 15, 20, 25, 30, 40) |
 | 4 | Memory | Designed subset: no swap, no compaction; working set by quotas (15) |
 | 5 | Security | Designed subset: capability handles, signing, entropy, hardening, IOMMU (80); identity, ACLs, DAC, measured boot, encryption at rest, firewall, certificate store deferred to R2/R3 (recorded); R1 is single-operator, multi-process |
 | 6 | I/O subsystem | Designed subset: PCIe NVMe, MSI-X, async rings (50) |
@@ -81,7 +81,7 @@ Product inventory coverage (all 41 sections):
 | 13 | Audio | Deferred to R3 |
 | 14 | Power | Deferred to R2 (no suspend in R1) |
 | 15 | IPC | Designed (60) |
-| 16 | Executable loading | Designed (25, KEF); C runtime non-goal R1, recorded |
+| 16 | Executable loading | Designed (25, KEF); the stable-syscall-ABI items of 16.2 are designed in 30 (additive versioning); C runtime non-goal R1, recorded |
 | 17 | Core libraries | Tether runtime and syscall wrappers designed in 65; C stdlib non-goal R1 (recorded) |
 | 18 | Services | 18.1 designed (65); 18.2 subset designed (log, console, network time); remainder deferred to R2 (recorded) |
 | 19 | Accounts | Single-operator R1; accounts deferred to R2 (recorded) |

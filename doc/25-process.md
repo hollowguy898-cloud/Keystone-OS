@@ -48,8 +48,10 @@ Process      = struct {
                                   // boot config (70)
     charged:   AtomicI64,          // the single owner of the page-cache and kernel-buffer
                                   // charge: the process's own mappings, pins, page-cache
-                                  // frames it faulted, and kernel buffers held on its
-                                  // behalf (52's socket queues); 55's per-file map is a
+                                  // frames it faulted, kernel buffers held on its
+                                  // behalf (52's socket queues), and frames it granted
+                                  // away until they are freed (R7-R4-17);
+                                  // 55's per-file map is a
                                   // derived diagnostic (R2-R4-8)
 
     image:     ImageId,
@@ -64,6 +66,13 @@ ImageId      = struct {
                                   // scoping, R2-R4-1)
     digest:    [u8; 32],
 }
+SigningKeyRef = [u8; 32]          // an Ed25519 public key from the 80 trust store
+                                  // (R7-R5-9)
+Path         = struct { ptr: UserPtr, len: u32 }    // spawn-time image path, copied
+                                                    // through the 15 accessors (R7-R5-9)
+Args         = struct { ptr: UserPtr, len: u32 }    // spawn-time argument block (R7-R5-9)
+GrantList    = struct { ptr: UserPtr, count: u32 }  // spawn-time handle grants (R7-R5-9)
+FrameQuota   = struct { limit: u64 }                // frames, 256..=1 MiB (R7-R5-9)
 ```
 KEF format (one grammar; KIF is the kernel section-set variant, 00). Sections are stored in table order, each 4 KiB aligned in the file; every permission-class boundary is 4 KiB aligned; sections are position-independent with a loader-applied bias (R2-R3-7):
 
@@ -99,11 +108,11 @@ Ordering claims in this document follow the 05 per-profile rule.
 
 Handle lookup `table_get(handle)`, lock-free: split (index, gen); read the slot; if gen matches and the slot is live, increment the object refcount atomically, recheck the generation; on change undo and retry. Bounded waiting, not wait-free (THPCS 16.10).
 
-Teardown on exit, fixed order, idempotent:
+Teardown on exit, fixed order, idempotent. Composition rule (R7-R2-2, R7-R5-2): steps 2 and 3 are L2 operations performed by the 30 exit composition before process_exit is entered — the exit syscall handler cancels the process's outstanding I/O through 50 (cancel rings, wait for completions, the device reset path on timeout) and revokes the grants this process created and drains its wait queues through 60 — so this component performs no upward call and the 00 layer rule holds by construction:
 1. Stop remaining tasks at safe points (20); cancellation unwinds kernel operations.
-2. Cancel outstanding I/O: cancel rings, wait for completions; on timeout take the device reset path (50) before unmapping.
-3. Revoke grants this process created: enumerate recorded grantee mappings, unmap via shootdown, drop references after acks (60).
-4. Revoke and free the handle table; drain wait queues.
+2. Outstanding I/O canceled before unmapping (performed by the 30 exit composition through 50: cancel rings, wait for completions, device reset path on timeout).
+3. Grants this process created revoked (performed by the 30 exit composition through 60: enumerate recorded grantee mappings, unmap via shootdown, drop references after acks).
+4. Revoke and free the handle table; drain wait queues (any waiter still enqueued is drained by the 30 composition through 60 before this step runs).
 5. Unmap the AS: drops mapping references; whole page-table tree freed; PCID flushed by shootdown (15).
 6. Free the image record; release the charged page-cache and kernel-buffer frames to the pool; return the child's unspent quota to the spawner, or to the init quota pool when the spawner is gone (R2-R4-8).
 
@@ -119,8 +128,8 @@ Handle lookup O(1); spawn O(image size) for the copy; teardown O(slots + mapping
 7. Teardown completes without waiting on unbounded device behavior: the reset path bounds the wait (enforcement: audit; 50 owns the bound).
 
 **Integration Points**
-Depends on: 10 (frames, quotas, references), 15 (AS, mappings, accessors for user copies), 20 (task spawn, stop, safe points). ImageSource is defined here; 30 composes 55's fs_read at the spawn handler (composition point, R1-R5-1).
-Depended on by: 30 (spawn family), 50 (rings, in-flight teardown), 52 (socket handles and queue charges), 55 (volume handles), 65 (spawn, runtime). Handle transfer and rights checks happen at the 30 composition point (00).
+Depends on: 10 (frames, quotas, references), 15 (AS, mappings, accessors for user copies), 20 (task spawn, stop, safe points). ImageSource is defined here; 30 composes 55's fs_read at the spawn handler (composition point, R1-R5-1). The exit composition (30) performs the step-2 and step-3 teardown operations through 50 and 60 before process_exit runs; ring ownership and volume-handle resolution likewise happen at the 30 composition point, so no 50-to-25 or 55-to-25 call edge exists (R6-R1-3, R7-R5-1).
+Depended on by: 30 (spawn family, exit composition), 52 (socket handles and queue charges), 65 (spawn, runtime), 70 (init: init process spawn). Handle transfer and rights checks happen at the 30 composition point (00).
 Signatures at the boundary:
 ```text
 fn process_spawn(img: &dyn ImageSource, path: &Path, args: Args,

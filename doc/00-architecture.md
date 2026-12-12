@@ -36,6 +36,7 @@ Bitmap   = u64    // bit per CPU, 0..63 (owner: 05; AtomicBitmap in 15 is the
                   // atomically updated form; R5-R3-3)
 FrameId  = u64    // physical frame number (owner: this document)
 TaskId   = u64    // monotonic, never reused within a boot (owner: this document)
+ProcessId = u64   // monotonic, never reused within a boot (owner: 25; R7-R5-9)
 Handle   = u64    // bits 0..15 index (0..4095), bits 16..63 gen (u48, monotonic
                    // per slot from 1, slot retired at gen 2^31). Index below 4096
                    // and retirement at 2^31 keep bit 63 clear, so a handle is always
@@ -43,7 +44,7 @@ Handle   = u64    // bits 0..15 index (0..4095), bits 16..63 gen (u48, monotonic
 PciAddr  = u16    // (bus:8, device:5, function:3) (owner: this document)
 VRange   = struct { base: VAddr, pages: u64 }     // page-aligned (owner: 15)
 TimerId  = u64    // monotonic (owner: 40)
-BatchDesc = struct { range: VRange, full_as: bool, pcid: u16, ack: AtomicU32 } // (owner: 05)
+BatchDesc // (owner: 05; the structural declaration lives in 05's Formal Definitions; listed here as a reference only, R7-R5-10)
 FileId   = u64    // KS-FS inode id (owner: 55)
 GrantId  = u64    // monotonic (owner: 60)
 EventId  = u64    // monotonic (owner: 60)
@@ -53,7 +54,7 @@ VolId    = u64    // monotonic (owner: 55)
 HandoffId = u64   // monotonic per boot, indexing Handoff records consumed at
                   // spawn and init (owner: 70; the Handoff struct is defined there)
 TaskConfig / TaskParam / WakeFlags  // (owner: 20)
-KErr     = enum { Fault, Invalid, Busy, NoMem, NoEnt, Perm, TimeOut, Again, ... } // frozen at R1
+KErr     = enum { Fault, Invalid, Busy, NoMem, NoEnt, Perm, TimeOut, Again } // the complete R1 member set, frozen; additive changes require an ABI-version bump (30; R7-R3-15)
 ABI_DATA_VA  = 0x0000_5000_0000_0000   // fixed vaddr, user R, kernel RW alias (owner: here)
 ABI_CODE_VA  = 0x0000_5000_0000_1000   // fixed vaddr, user RX (owner: here)
 ```

@@ -5,9 +5,12 @@ The frame allocator owns all physical memory after boot. It provides frame alloc
 
 **Formal Definitions**
 ```text
-FrameId     = u64                 // frame i covers [i*4096, i*4096+4096)
-Order       = u8                  // 0..=10; block size 4096 << order bytes, max 4 MiB
+FrameId     = u64                 // reference: owned by 00; frame i covers
+                                  // [i*4096, i*4096+4096)
+Order       = u8                  // 0..=10; block size 4096 << order bytes,
+                                  // max 4 MiB; max_order = 10 (R7-R2-1)
 DomainId    = u8                  // NUMA domain index, 0..=7
+NCPUS       = 64                  // the declared CPU maximum (00; R7-R2-11)
 
 FrameState  = enum { Free, Owned, Magazine(u8 /*cpu*/), Reclaim, Boot }
 
@@ -27,7 +30,9 @@ FrameMeta   = struct {
 
 BuddySpan  = struct {             // buddy-managed span: 4 MiB aligned, 2^k frames
     base:     FrameId,             // base % 1024 == 0
-    count:    FrameId,             // power of two frames
+    count:    FrameId,             // power of two frames, at most 1024 (one 4 MiB
+                                  // core, matching 70's span construction;
+                                  // R7-R2-1)
 }
 EdgePool    = struct {            // non-coalescing order-0 pool for span remainders
     frames:   FreeList,
@@ -48,10 +53,13 @@ PerCpuMag   = struct {
     len:      u8,
 }
 DomainStats = struct {            // updated under the domain lock
-    largest_free: [u8; 11],
+    largest_free_bytes: u64,       // the largest free block in bytes (R7-R2-10)
+    total_free_bytes:   u64,       // all free frames in bytes
     free_count:   [i64; 11],
     mags_held:    i64,
-    frag_ratio:   u64,             // 1 - (largest_free_bytes / total_free_bytes), Q16
+    frag_ratio:   u64,             // 65536 - ((largest_free_bytes << 16) /
+                                  // total_free_bytes), Q16; multiply before divide;
+                                  // 0 when total_free_bytes is 0 (R7-R2-10)
 }
 ```
 Transition table (all transitions are single CAS operations on FrameWord; R2-R2-1):
@@ -70,23 +78,25 @@ Transition table (all transitions are single CAS operations on FrameWord; R2-R2-
 `alloc(order, domain) -> Result<FrameId, KErr>`:
 1. If order is 0 and the magazine for the domain is non-empty, pop with preemption disabled; CAS the word from (Magazine, 0) to (Owned, 0); update live with an atomic increment. Cost O(1), no locks.
 2. If the magazine is empty, refill up to 32 frames under the domain lock from the buddy, folding edge-pool frames into the magazine when the buddy is empty at order 0 (R2-R2-10); release the lock before returning.
-3. Buddy allocation: find the smallest order `o >= order` with a non-empty list, remove the head, split down; then transition every covered frame of the returned block to (Owned, 0), all inside the same alloc critical section (domain lock on the buddy path, preemption disabled on the magazine path) (R3-R2-1, R4-R2-2). Buddy arithmetic in frame units: buddy = head ^ (1 << order); the computed buddy is checked in-domain before any coalesce or split. `live` is updated by 2^k for an order-k allocation.
+3. Buddy allocation: find the smallest order `o >= order` with a non-empty list, remove the head, split down; then transition every covered frame of the returned block to (Owned, 0), all inside the same alloc critical section (domain lock on the buddy path, preemption disabled on the magazine path) (R3-R2-1, R4-R2-2). Buddy arithmetic in frame units: buddy = head ^ (1 << order); the computed buddy is checked in-span (inside the same BuddySpan as the head) and in-domain before any coalesce or split (R7-R2-1). `live` is updated by 2^k for an order-k allocation.
 4. Any failure returns Err with no state mutation (transactionality; verified in 92 row VP-10-1).
 
 `free(frame, order)`:
 1. Look up FrameMeta; CAS the word from (Owned, 0) to (Reclaim, 0). A mismatched state or order returns `Err(KErr::Invalid)`; this is the double-free and wrong-order guard, and the CAS makes it atomic against concurrent duplicate frees.
-2. The CAS winner inserts into the magazine if order is 0 and space exists (with preemption disabled on the owning CPU); an edge-classified frame whose magazine is full inserts into the edge pool under the domain lock (R6-R2-6); otherwise the winner coalesces upward under the domain lock while the in-domain buddy is Free at the same order. Edge classification is decidable by geometry: a frame is edge-classified when it lies inside none of the domain's BuddySpans, a lookup against Domain.spans (R3-R2-8).
+2. The CAS winner inserts into the magazine if order is 0 and space exists (with preemption disabled on the owning CPU); an edge-classified frame whose magazine is full inserts into the edge pool under the domain lock (R6-R2-6); otherwise the winner coalesces upward under the domain lock while order is below max_order (10), the computed buddy lies inside the same BuddySpan as the head, and that buddy is Free at the same order: coalescing is intra-span by precondition, because the XOR buddy relation is valid only inside one aligned power-of-two span, never across spans (R7-R2-1). The terminal free (and drop_ref's zero transition, step 3) decrements live by 2^order under the same atomic discipline as the increment (R7-R2-9). Edge classification is decidable by geometry: a frame is edge-classified when it lies inside none of the domain's BuddySpans, a binary search against Domain.spans, which is sorted by base (R3-R2-8, R7-R2-9).
 3. `drop_ref(frame)`: CAS from (Owned, n) to (Owned, n-1); at zero the releasing CPU completes the free path.
 
 All magazine accesses (pop, insert, refill write) run with preemption disabled on the owning CPU (R2-R2-13).
 
 Quiescence for the accounting identity (invariant 6): observed under the domain lock, or when all CPUs of the domain have advanced quiesce_gen (05) since observation began. The identity: `total = free lists + edge pools + magazines + owned` (R2-R2-10).
 
-Worst case is O(max_order) through the buddy path; the magazine path is O(1). Space is O(max_phys/4 KiB) for FrameMeta plus O(64 * 32) frames in magazines.
+Worst case is O(max_order) through the buddy path; the magazine path is O(1); the free-path edge classification is O(log s) in the span count (binary search over the sorted span table; R7-R2-9). Space is O(max_phys/4 KiB) for FrameMeta plus O(64 * 32) frames in magazines.
+
+Translation record (THPCS 57.25, concise; R7-R2-8): (1) requirement: allocate and free physical frames in power-of-two orders with bounded fragmentation and O(1) amortized hot paths. (2) interpretation: a buddy system over 4 MiB-aligned spans with per-CPU magazines for the order-0 hot path and a non-coalescing edge pool for span remainders. (3) domains: order 0..=10, frame counts per span at most 1024, refc 0..=2^31-1. (4) preconditions: the XOR buddy relation holds only inside one aligned power-of-two span (intra-span, R7-R2-1); every free carries the correct order; the boot allocator is retired before first use. (5) algorithm: single-CAS FrameWord transitions plus magazine and buddy paths as specified. (6) selection: one atomic word per frame beats separate state and refc fields (one cache line, no torn pairs); magazines beat pure buddy for the order-0 rate. (7) rejected alternatives: per-frame mutexes (space and contention), lazy coalescing (fragmentation unbounded without a pass). (8) representation: FrameWord bit layout as declared; DomainStats in Q16. (9) intermediate ranges: refc bounded by 2^31, counts by span size, frag_ratio by 65536. (10) correctness argument: the transition table's guards make every illegal transition fail the CAS; the accounting identity closes at quiescent points. (11) termination: the coalesce loop runs at most max_order times (the order bound and the intra-span guard terminate it, R7-R2-1); the split loop likewise. (12) invariants: items 1 through 6 below. (13) implementation decisions: preemption-disabled magazine access; domain lock for the buddy path. (14) optimization: magazine refill batch 32; edge pool avoids cross-span unrepresentable blocks. (15) verification evidence: VP-10-1 through VP-10-5 (92); the frame-alloc fuzz target (91, two CPUs). (16) limitations: no compaction or migration; contiguous allocations above 4 MiB unsupported.
 
 **Invariants**
 1. A frame is in exactly one of: a free list, an edge pool, a magazine, the Owned state, or Boot (enforcement: panic; 92 row VP-10-2).
-2. No frame appears in two free lists; in-domain free blocks at the same order are merged before insertion completes (enforcement: Construct, verified by 92 row VP-10-2).
+2. No frame appears in two free lists; in-span free blocks at the same order are merged before insertion completes, and no coalesce crosses a span boundary (enforcement: Construct, verified by 92 row VP-10-2; R7-R2-1).
 3. A failed alloc leaves all counters, lists, pools, magazines, and metadata unchanged (enforcement: error; 92 row VP-10-1).
 4. Frames marked Boot are never returned by alloc; the boot allocator is retired before the first task-context allocation and later use panics. Boot-region retention: boot services code, boot services data, and loader data are marked Boot at handoff until the owning device is reset and its DmaDomain attached (70's quiescence step), then released (R2-R4-3) (enforcement: panic).
 5. The accounting identity `total = free + edges + magazines + owned` holds at every quiescent point (enforcement: audit; 92 row VP-10-3).
@@ -94,7 +104,7 @@ Worst case is O(max_order) through the buddy path; the magazine path is O(1). Sp
 
 **Integration Points**
 Depends on: 05 (per-CPU areas, quiesce_gen). Consumes Handoff data from 70 (memory map, region retention table; handoff-data class, 00).
-Depended on by: 15 (alloc, free, retain, drop_ref), 20 (kernel, worker, and idle stacks), 25 (frame quotas, charged counter), 50 (pin frames), 52 (receive frames), 55 (page cache frames), 60 (grant references via retain).
+Depended on by: 15 (alloc, free, retain, drop_ref), 20 (kernel, worker, and idle stacks), 25 (frame quotas, charged counter), 50 (pin frames), 52 (receive frames), 55 (page cache frames), 60 (grant references via retain), 70 (init: handoff, boot-region retention release).
 Signatures at the boundary:
 ```text
 fn alloc(order: u8, dom: DomainId) -> Result<FrameId, KErr>

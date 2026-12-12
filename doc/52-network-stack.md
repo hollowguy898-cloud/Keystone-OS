@@ -10,9 +10,10 @@ Socket      = struct {
     proto:    enum { Tcp, Udp },
     local:    EndPoint, remote: EndPoint,
     state:    TcpState,           // TCP only; UDP sockets are always Ready
-    rx:       BoundedQueue<FrameId>,  // page-cache-backed receive frames, cap 1024 frames;
-                                  // every queued frame is charged to the owning
-                                  // process's charged counter (25); ByteQuota is a
+    rx:       BoundedQueue<FrameId>,  // receive frames allocated from 10, charged to the
+                                  // owning process's charged counter as kernel buffers
+                                  // (25); cap 1024 frames (R7-R3-24);
+                                  // ByteQuota is a
                                   // sub-limit inside the process frame quota, not an
                                   // independent budget (R2-R4-2)
     tx_q:     BoundedQueue<PinSet>,   // pinned user frames awaiting completion
@@ -45,11 +46,11 @@ Per-protocol validation table (R1-R4-19), checked in this order, each failure dr
 |---|---|---|
 | Ethernet | ethertype in the supported set; frame length at least the header | fixed |
 | IPv4 | version; IHL >= 5; IHL*4 <= total length; total length <= received and >= IHL*4; segment length = total length - IHL*4, computed only after the check | fixed |
-| IPv6 | version; payload length <= received; extension chain at most 8 headers, each length field bounded; segment length = payload length minus the extension-header chain bytes consumed, computed after the chain bound check (R3-R4-9) | chain <= 8 |
+| IPv6 | version; payload length + 40 <= received (the payload length excludes the fixed 40-byte header, so the bound is checked against the received frame length minus 40); extension chain at most 8 headers, each length field bounded; segment length = payload length minus the extension-header chain bytes consumed, computed after the chain bound check (R3-R4-9, R7-R3-3) | chain <= 8 |
 | IPv6 fragments | dropped and counted (no reassembly in R1) | fixed |
 | IPv4 fragments | reassembly per the design below (R4-R4-2) | table cap 64 entries; datagram cap 64 KiB |
 | TCP | data offset >= 5, data offset*4 <= segment length (segment length as defined in the IPv4 row for IPv4-carried segments and in the IPv6 row for IPv6-carried segments; R3-R4-9) | fixed |
-| UDP | length field <= received and >= 8 | fixed |
+| UDP | length field <= segment length and >= 8 (segment length as defined by the carrying IP row; R7-R3-3) | fixed |
 
 Header definitions per row: Ethernet header is the fixed 14 bytes; the full IPv4 header is IHL*4 bytes; the fixed IPv4 part is 20 bytes; the UDP header is 8 bytes (R2-R4-14).
 
@@ -57,7 +58,7 @@ Send path (R4-R1-4): the submitting io_submit validates and pins the user pages 
 
 Retransmission timers ride the flow CPU's timer heap; on `KErr::Busy` (heap full), the flow CPU falls back to a bounded periodic retransmission scan once per RTT estimate, which degrades timing but preserves reliability (declared degradation, R1-R3-16).
 
-IPv4 reassembly design (R4-R4-2, R5-R4-2, R5-R5-4): each partial datagram is keyed to the first fragment's RSS queue CPU; non-first fragments are handed to that CPU's kworker as deferred work, so one CPU owns each entry and the expiry timer is armed and cancelled locally (40's local-only rule). The expiry callback drops by TimerId and treats absence as already completed (idempotent). The table cap is 64 concurrent datagrams, the datagram cap 64 KiB, the expiry 30 s; per-entry and table-cap overflow drop and count. Any overlapping fragment is rejected and counted (reject-and-count; R5-R5-7). Frames are charged to the destination socket's owning process once the flow is resolvable, and to the kernel reassembly charge bucket declared in 25 (bounded by the caps, at most 4 MiB, counted against the kernel reserve) before that. The lock class is the page-cache class (a shared volume-independent table would take the per-CPU partition instead).
+IPv4 reassembly design (R4-R4-2, R5-R4-2, R5-R5-4): each partial datagram is keyed to the first fragment's RSS queue CPU; non-first fragments are handed to that CPU's kworker as deferred work, so one CPU owns each entry and the expiry timer is armed and cancelled locally (40's local-only rule). Owner discovery (R7-R3-18): the receiving CPU of a non-first fragment looks the owner up in a fixed-size, read-mostly map keyed by (src, dst, id, proto), written by the first fragment's CPU with a release store and read with an acquire load before the defer_to handoff; the map has 64 slots with round eviction and a drop-and-count overflow. The expiry callback drops by TimerId and treats absence as already completed (idempotent). The table cap is 64 concurrent datagrams, the datagram cap 64 KiB, the expiry 30 s; per-entry and table-cap overflow drop and count. Any overlapping fragment is rejected and counted (reject-and-count; R5-R5-7). Frames are charged to the destination socket's owning process once the flow is resolvable, and to the kernel reassembly charge bucket declared in 25 (bounded by the caps, at most 4 MiB, counted against the kernel reserve) before that. Charge lifecycle (R7-R2-15): the bucket charge releases in the same step that a completed datagram's frames are enqueued to the socket queue (the process charge then applies), and at drop-and-count and expiry in the same step the frames are freed. Synchronization: the per-CPU entry tables are single-owner after the handoff and carry no lock; the owner map is the lock-free read-mostly structure above; no page-cache lock is involved (the per-volume page-cache class does not apply to reassembly; R7-R3-18, R7-R4-19). Watchdog interaction (R7-R3-13): when the 40 watchdog removes a CPU, the housekeeping kworker expires that CPU's reassembly entries (releasing their charges) and resets its sockets with an audit event, a one-time relaxation of the flow-CPU rule recorded here; the removed CPU's RSS queues are disabled in the NIC table before the removal is published.
 
 Cost: parse O(1) per header with the chain bound; flow lookup O(1) hash; send path O(1) per segment plus the copy. Space: O(rx cap + tx queue) per socket.
 
@@ -70,7 +71,7 @@ Cost: parse O(1) per header with the chain bound; flow lookup O(1) hash; send pa
 
 **Integration Points**
 Depends on: 10 (receive frames), 25 (socket handles and queue charges), 15 (accessors for the recv copy), 40 (flow timers, deferred work), 50 (rings, completions, pinning, header scratch domain), 60 (socket readable events, waits), 05 (doorbell ordering, fences).
-Depended on by: 30 (socket ops), 65 (the network service). The time service supplies bounded step-monotonic adjustments to 40.
+Depended on by: 30 (socket ops), 65 (the network service), 70 (init: NIC bring-up). The time service supplies bounded step-monotonic adjustments to 40.
 Signatures at the boundary:
 ```text
 fn socket_create(proto: Proto, local: EndPoint) -> Result<Handle, KErr>

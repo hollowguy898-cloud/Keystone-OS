@@ -95,7 +95,7 @@ Register rows (all Draft, all E0, all hardware Unknown until 01 is populated):
 | PC-C-2 | Composite | network request-response stream (64 B request, 4 KiB response, exponential think time 5 ms mean) with concurrent QD-32 storage I/O: p99 < 50 us | BR-1 | mixed | 2 GiB floor per 01 | not applicable (no determinism requirement on this row; R3-R5-3) | not applicable (no floating-point or approximate arithmetic on the path; R3-R5-3) |
 | PC-C-3 | Composite | console session replay: keystroke-to-echo p99 < 50 ms, an absolute user-perceivable target; measured-components: 65 (R2-R5-5) | BR-1 | mixed | 2 GiB floor per 01 | not applicable (no determinism requirement on this row; R3-R5-3) | not applicable (no floating-point or approximate arithmetic on the path; R3-R5-3) |
 
-Every row carries the Appendix F field set (R1-R5-2); not-applicable entries carry a reason. Micro rows are diagnostic; composite rows gate qualification (THPCS 40.2, R1-R5-5). Composite targets are revisable only through the register's revision mechanism and only before the first measurement of that row, never after (R2-R5-2).
+Every row carries the PerfContract field set declared above (R1-R5-2). The remaining Appendix F fields (component owner, declared effects, platform and ABI, ISA baseline, optional ISA extensions, memory-bandwidth assumptions, functional-correctness contract, concurrency contract, security contract, WCET requirement, TAIE analysis status, formal-verification status, known limitations) are carried at implementation by 92's rows and 91's suites rather than duplicated per row: a recorded design-phase decision (R7-R4-13). Micro rows are diagnostic; composite rows gate qualification (THPCS 40.2, R1-R5-5). Composite targets are revisable only through the register's revision mechanism and only before the first measurement of that row, never after (R2-R5-2).
 
 Regression thresholds (THPCS 41.4, R1-R5-8):
 - Composite rows: a regression above 5 percent on p50 or above 10 percent on p99 blocks acceptance of the change.
@@ -126,7 +126,7 @@ Candidate matrix (R2-R5-11). Hot-path rows, the class that requires the full can
 5. Baseline records are frozen at capture; retuning requires a new BaselineId with a note (enforcement: audit).
 
 **Integration Points**
-Depends on: 01 (targets), all component documents (objectives), 91 (test matrix), 92 (verification evidence classes).
+Depends on: none (call edges). References (00 edge classes; R7-R4-8): 01 (targets), all component documents (objectives), 91 (test matrix), 92 (verification evidence classes).
 Depended on by: the qualification gate (01 release mapping), the review protocol (95).
 Signatures at the boundary:
 ```text
